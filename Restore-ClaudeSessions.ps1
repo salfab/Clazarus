@@ -72,6 +72,7 @@ $palette = @{
     cursor   = 140, 175, 255
     cursorBg = 38, 46, 68
     doomed   = 225, 105, 105   # red: marked for deletion
+    wsl      = 180, 140, 255   # violet: the WSL distribution in front of a folder
 }
 
 function Fg([int[]]$rgb) { "$esc[38;2;$($rgb[0]);$($rgb[1]);$($rgb[2])m" }
@@ -184,6 +185,15 @@ $rowWidth = $consoleWidth - 1
 # Title column: at most 40 characters, half of the remaining space on a narrow console
 $titleWidth = [math]::Max(12, [math]::Min(40, [int](($consoleWidth - 23) / 2)))
 
+# A folder as shown (maybe cut), with the WSL distribution in front of it in violet, then $color again
+function Format-Place($s, [string]$text, [int[]]$color) {
+    $prefix = if ($s.Distro) { "$($s.Distro):" } else { '' }
+    $n = [math]::Min($prefix.Length, $text.Length)
+    if ($n -gt 0 -and $text.StartsWith($prefix.Substring(0, $n))) {
+        "$(Fg $palette.wsl)$($text.Substring(0, $n))$(Fg $color)$($text.Substring($n))"
+    } else { "$(Fg $color)$text" }
+}
+
 # Row layout: pointer, mark, time, title, folder
 function Format-Row($s, [bool]$isChecked, [bool]$isCursor, [bool]$isDoomed = $false) {
     if ($isDoomed)  { $mark = '✕'; $markColor = $palette.doomed;   $titleColor = $palette.doomed }
@@ -196,7 +206,7 @@ function Format-Row($s, [bool]$isChecked, [bool]$isCursor, [bool]$isDoomed = $fa
     $dir = (Cut $s.Place $dirWidth).PadRight([math]::Max(0, $dirWidth))
     # No reset inside the row, so the cursor background spans the whole line
     "$bg$(Fg $palette.cursor)$pointer $(Fg $markColor)$mark  $(Fg $palette.time)$('{0:dd.MM HH:mm}' -f $s.LastActivity)  " +
-        "$(Fg $titleColor)$title $(Fg $palette.dim)$dir$reset"
+        "$(Fg $titleColor)$title $(Format-Place $s $dir $palette.dim)$reset"
 }
 
 # Second line of a row: the session summary, under the title column
@@ -758,5 +768,5 @@ if (Get-Command wt.exe -ErrorAction SilentlyContinue) {
 if ($chosen | Where-Object Distro) { $shellName += ' / WSL' }
 Write-Ansi ('  ' + (Paint "Resurrecting $($chosen.Count) session(s)" $palette.text) + (Paint "  in $shellName" $palette.dim))
 foreach ($s in $chosen) {
-    Write-Ansi ('  ' + (Paint '► ' $palette.selected) + (Paint $s.Title $palette.text) + '  ' + (Paint $s.Place $palette.dim))
+    Write-Ansi ('  ' + (Paint '► ' $palette.selected) + (Paint $s.Title $palette.text) + '  ' + (Format-Place $s $s.Place $palette.dim) + $reset)
 }
