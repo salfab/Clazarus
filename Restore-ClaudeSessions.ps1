@@ -583,6 +583,27 @@ function Find-GitBash {
     $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
 }
 
+function Get-TerminalSettingsPath {
+    @(
+        "$env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"
+        "$env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json"
+        "$env:LOCALAPPDATA\Microsoft\Windows Terminal\settings.json"
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+}
+
+# The GUID of the visible Windows Terminal profile named after a WSL distribution (WSL generates one per
+# distribution, named like it), so a WSL tab gets that profile's look (colors, font). Null when there is none.
+function Get-WslProfileGuid([string]$distro) {
+    $settingsPath = Get-TerminalSettingsPath
+    if (-not $settingsPath) { return $null }
+    try {
+        $settings = Read-JsonWithComments $settingsPath
+        $list = if ($settings.profiles.list) { $settings.profiles.list } else { $settings.profiles }
+        @($list) | Where-Object { $_.name -eq $distro -and $_.guid -and -not $_.hidden } |
+            Select-Object -First 1 -ExpandProperty guid
+    } catch { $null }
+}
+
 # The default profile of Windows Terminal: Name, Kind (powershell, cmd, bash), Exe, and Guid
 # (null when the profile cannot be told). Anything unreadable or unknown, such as WSL, gives Windows PowerShell.
 function Get-TerminalShell {
@@ -593,11 +614,7 @@ function Get-TerminalShell {
         '{0caa0dad-35be-5f56-a8ff-afceeeaa6101}' = 'cmd.exe'
         '{2ece5bfe-50ed-5f3a-ab87-5cd4baafed2b}' = 'bash.exe'         # Git Bash
     }
-    $settingsPath = @(
-        "$env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"
-        "$env:LOCALAPPDATA\Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json"
-        "$env:LOCALAPPDATA\Microsoft\Windows Terminal\settings.json"
-    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    $settingsPath = Get-TerminalSettingsPath
     if (-not $settingsPath) { return $fallback }
     try {
         $settings = Read-JsonWithComments $settingsPath
@@ -710,7 +727,10 @@ if (Get-Command wt.exe -ErrorAction SilentlyContinue) {
         # wt reads ";" as a command separator, and the title is quoted
         $tabTitle = $s.Title -replace '"', "'" -replace ';', ','
         if ($s.Distro) {
-            "new-tab --title `"$tabTitle`" wsl.exe $(Get-WslArguments $s $tabTitle)"
+            # The distribution's own profile gives the tab its look; the command line still starts claude
+            $wslGuid = Get-WslProfileGuid $s.Distro
+            $profileArg = if ($wslGuid) { "-p `"$wslGuid`" " } else { '' }
+            "new-tab $profileArg--title `"$tabTitle`" wsl.exe $(Get-WslArguments $s $tabTitle)"
         } else {
             # The profile keeps the tab's look (colors, font) when the shell is the profile's own
             $profileArg = if ($shell.Guid) { "-p `"$($shell.Guid)`" " } else { '' }
