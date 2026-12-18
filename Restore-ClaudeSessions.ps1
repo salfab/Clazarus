@@ -471,6 +471,13 @@ if ($updateTo) {
         Invoke-WebRequest "https://raw.githubusercontent.com/salfab/Clazarus/$updateTo/Restore-ClaudeSessions.ps1" `
             -OutFile $download -UseBasicParsing -TimeoutSec 10
         Move-Item $download $PSCommandPath -Force
+        # The "claude" function for WSL folders, when install.ps1 put it here
+        $wslClaude = Join-Path $PSScriptRoot 'claude-wsl.ps1'
+        if (Test-Path $wslClaude) {
+            Invoke-WebRequest "https://raw.githubusercontent.com/salfab/Clazarus/$updateTo/claude-wsl.ps1" `
+                -OutFile "$wslClaude.download" -UseBasicParsing -TimeoutSec 10
+            Move-Item "$wslClaude.download" $wslClaude -Force
+        }
         Set-Content $versionFile $updateTo -Encoding ASCII
     } catch {
         # Download failed: the installed copy is unchanged, and relaunched below all the same,

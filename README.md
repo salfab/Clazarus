@@ -18,6 +18,8 @@ It works with the shell you already use:
 - **WSL**: sessions of `claude` running inside a WSL distribution are listed too (as
   `Ubuntu:/home/you/project`) and reopened in their distribution.
 - The `clazarus` command runs from PowerShell, cmd, Git Bash and WSL.
+- **`claude` in WSL folders**: in PowerShell, `claude` typed in a folder that lives in WSL starts the
+  distribution's `claude` there, so the session is recorded, and later resumed, in WSL.
 
 ![Clazarus picker in Windows Terminal](docs/screenshot.png)
 
@@ -43,9 +45,18 @@ puts that folder on your user `PATH`; `-Uninstall` removes it. The command works
 Git Bash and WSL (a second shim, a shell script named `clazarus`, serves both; WSL sees it through the
 Windows `PATH`). Terminals opened before the install need a restart to find the command.
 
+It also copies `claude-wsl.ps1` there and adds one line to your PowerShell profiles (`profile.ps1` of
+PowerShell 7 and of Windows PowerShell) that loads it. It defines a `claude` function: in a folder that
+lives in WSL, reached as `\\wsl$\<distro>\...`, `\\wsl.localhost\<distro>\...` or through a Windows
+symbolic link to such a folder (for example `C:\sources\project` linked to
+`\\wsl$\Ubuntu\home\you\project`), it runs `wsl.exe -d <distro> --cd <folder>` and starts the
+distribution's `claude` with your arguments. Anywhere else it runs the Windows `claude` unchanged.
+`-NoWslClaude` installs without it; `-Uninstall` removes the profile line too. Only PowerShell gets
+the function: cmd and Git Bash still run the Windows `claude`.
+
 **Updates are automatic.** On every start, the installed copy compares the commit it was installed
 from with the head of `main` on GitHub. When `main` has moved, it downloads the new script and runs
-that one. Offline, it runs the installed version. `clazarus -NoUpdate` skips the check.
+that one, and updates `claude-wsl.ps1` along with it. Offline, it runs the installed version. `clazarus -NoUpdate` skips the check.
 
 ## Usage
 
@@ -107,7 +118,8 @@ Options:
   (and `root`) for every distribution `wsl -l` lists, except Docker's own, and shows them with the
   distribution in front of the folder (`Ubuntu:/home/you/project`). A WSL session is reopened
   as a tab running `wsl.exe -d <distro> --cd <folder>`, where a bash login shell starts `claude`
-  and then leaves you on your shell, whatever the default profile of Windows Terminal is. Whether
+  and then leaves you on your shell. The tab takes the look of the Windows Terminal profile named
+  after the distribution, which WSL generates, or of the default profile when there is none. Whether
   a WSL session is still running is read from the distribution's `/proc`.
 - **Remote Control**: every resurrected session starts with `--remote-control "<title>"`, so it
   shows up under its own name in the Claude app. Whether a session had Remote Control before the
