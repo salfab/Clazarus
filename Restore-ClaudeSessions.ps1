@@ -508,13 +508,16 @@ Write-Status 'reading sessions...'
 $live = @{}
 foreach ($s in Get-LiveSessions) { $live[$s.sessionId] = $s }
 
-# What was read in each transcript, kept between runs: a transcript is read again only when its size or date changed
+# What was read in each transcript, kept between runs: a transcript is read again only when its size or date changed.
+# The cache also records the commit of the script that wrote it: another version may extract titles differently,
+# so it starts from scratch. Without a known commit (no version file, no git) the cache is not used at all.
 $cacheFile = Join-Path $env:LOCALAPPDATA 'Clazarus\cache.json'
 $cache = @{}
-if (-not $NoCache -and (Test-Path -LiteralPath $cacheFile)) {
+$useCache = (-not $NoCache) -and [bool]$commit
+if ($useCache -and (Test-Path -LiteralPath $cacheFile)) {
     try {
         $loaded = Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($loaded.version -eq 1) { foreach ($e in $loaded.files.PSObject.Properties) { $cache[$e.Name] = $e.Value } }
+        if ($loaded.version -eq 1 -and $loaded.script -eq $commit) { foreach ($e in $loaded.files.PSObject.Properties) { $cache[$e.Name] = $e.Value } }
     } catch { }
 }
 $newCache = @{}
@@ -618,10 +621,10 @@ if ($updateTo) {
 
 $sessions = @($sessions | Sort-Object LastActivity -Descending)
 
-if (-not $NoCache) {
+if ($useCache) {
     try {
         New-Item -ItemType Directory -Force (Split-Path $cacheFile) | Out-Null
-        $json = [pscustomobject]@{ version = 1; files = $newCache } | ConvertTo-Json -Depth 4 -Compress
+        $json = [pscustomobject]@{ version = 1; script = $commit; files = $newCache } | ConvertTo-Json -Depth 4 -Compress
         [IO.File]::WriteAllText("$cacheFile.tmp", $json, (New-Object Text.UTF8Encoding $false))
         Move-Item "$cacheFile.tmp" $cacheFile -Force
     } catch { }

@@ -125,7 +125,9 @@ Options:
   a WSL session is still running is read from the distribution's `/proc`.
 - **Speed**: what is read in each transcript (folder, title, recap) is kept in
   `%LOCALAPPDATA%\Clazarus\cache.json`, and a transcript is read again only when its size or date
-  changed. `-NoCache` ignores it. The file can be deleted at any time.
+  changed. The cache starts over whenever the script is updated, since a new version may read titles
+  differently, and it is not used when the version (shown after the logo) is unknown. `-NoCache` ignores
+  it. The file can be deleted at any time.
 - **Remote Control**: every resurrected session starts with `--remote-control "<title>"`, so it
   shows up under its own name in the Claude app. Whether a session had Remote Control before the
   reboot is not recorded anywhere that survives it, so it is enabled for all of them.
