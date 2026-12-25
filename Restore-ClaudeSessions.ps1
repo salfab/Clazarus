@@ -26,6 +26,8 @@ param(
     [switch]$IncludeDesktop,
     # Do not look for sessions inside WSL distributions (reading them starts the distributions)
     [switch]$NoWsl,
+    # Read every transcript again instead of reusing what the previous run found in the unchanged ones
+    [switch]$NoCache,
     # Print the list without the interactive picker
     [switch]$ListOnly,
     # Skip the update check of the installed copy
@@ -139,40 +141,155 @@ function Get-LiveSessions {
     }
 }
 
-# Claude Code config folders inside WSL, one per Linux user of each distribution, reached as \\wsl$\ paths.
-# Reading a stopped distribution starts it, hence -NoWsl.
-function Get-WslSources {
+# The WSL distributions to read, one name per line. Docker's own are no user sessions; reading a stopped one starts it.
+function Get-WslDistros {
     if ($NoWsl -or -not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { return }
     # wsl.exe prints UTF-16: the NUL characters left in the text are dropped. Names have no spaces, which
-    # also discards the messages printed when WSL has no distribution. Docker's own distributions are no user sessions.
-    $names = @(& wsl.exe -l -q 2>$null | ForEach-Object { ($_ -replace "`0", '').Trim() } |
+    # also discards the messages printed when WSL has no distribution.
+    @(& wsl.exe -l -q 2>$null | ForEach-Object { ($_ -replace "`0", '').Trim() } |
         Where-Object { $_ -match '^\S+$' -and $_ -notmatch '^docker-desktop' })
-    foreach ($name in $names) {
-        $root = "\\wsl`$\$name"
-        $homes = @("$root\root") + @(Get-ChildItem "$root\home" -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName)
-        foreach ($homeDir in $homes) {
-            # /root is not readable by a regular user: access denied just means "no sessions here"
-            if (Test-Path -LiteralPath "$homeDir\.claude\projects" -ErrorAction SilentlyContinue) {
-                [pscustomobject]@{ Claude = "$homeDir\.claude"; Distro = $name; Root = $root }
-            }
-        }
-    }
 }
 
-# Same as Get-LiveSessions, for a WSL config folder: the registry holds Linux PIDs, checked in the distribution's /proc
-function Get-WslLiveSessions($source) {
-    $registry = Join-Path $source.Claude 'sessions'
-    # Without /proc nothing can be told: no session is taken for running
-    if (-not (Test-Path -LiteralPath $registry) -or -not (Test-Path -LiteralPath "$($source.Root)\proc\1")) { return }
-    foreach ($f in Get-ChildItem -LiteralPath $registry -Filter *.json -File) {
-        $j = try { Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $null }
-        if (-not $j -or -not $j.sessionId -or -not $j.pid) { continue }
-        if (-not (Test-Path -LiteralPath "$($source.Root)\proc\$($j.pid)")) { continue }
-        # The PID may have been reused since a crash: the process must be a claude
-        $cmdline = try { Get-Content -LiteralPath "$($source.Root)\proc\$($j.pid)\cmdline" -Raw -ErrorAction Stop } catch { $null }
-        if ($null -ne $cmdline -and $cmdline -notmatch 'claude') { continue }
-        $j
+# Runs a shell script in a distribution and returns its output lines. The script goes in through stdin and the
+# output comes back through a file, both raw UTF-8: nothing is quoted or re-encoded on the way.
+function Invoke-WslScript([string]$distro, [string]$script) {
+    $base = Join-Path $env:TEMP "clazarus-$PID-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    try {
+        [IO.File]::WriteAllText("$base.sh", ($script -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
+        Start-Process wsl.exe -ArgumentList "-d $distro --exec sh -s" -NoNewWindow -Wait `
+            -RedirectStandardInput "$base.sh" -RedirectStandardOutput "$base.out" -RedirectStandardError "$base.err"
+        if (Test-Path -LiteralPath "$base.out") { [IO.File]::ReadAllText("$base.out", [Text.Encoding]::UTF8) -split "`r?`n" }
+    } catch { }
+    finally { Remove-Item "$base.sh", "$base.out", "$base.err" -Force -ErrorAction SilentlyContinue }
+}
+
+# One distribution: its transcripts (path, size, date), its sessions still running, and the folder, title and recap
+# lines of the transcripts that changed since the last run. Reading files through \\wsl$ costs a round trip per
+# folder and per file, so the distribution does the work itself, in a single wsl.exe call whatever the number of sessions.
+function Get-WslData([string]$distro) {
+    # What the cache already knows of this distribution: path, size and date, which find prints the same way
+    $known = foreach ($e in $cache.GetEnumerator()) {
+        if ($e.Key.StartsWith("wsl:${distro}:") -and $e.Value.Scanned -and $e.Value.Stamp) {
+            $e.Key.Substring("wsl:${distro}:".Length) + "`t" + ($e.Value.Stamp -replace '\|', "`t")
+        }
     }
+    # Per transcript of the last -Days days: an F line, then, unless the cache knows it, the lines of its first
+    # 50 that name the folder (W), the last title (C and A), recap (Y) and prompt (P). Then the registry of running
+    # sessions (S), and the claude processes (L): the registry holds Linux PIDs, and a PID may have been reused
+    # since a crash, so the process must be a claude.
+    $script = @'
+tab=$(printf '\t')
+known=$(mktemp)
+cat > "$known" <<'CLAZARUS_KNOWN'
+__KNOWN__
+CLAZARUS_KNOWN
+for h in /root /home/*; do
+  [ -d "$h/.claude/projects" ] || continue
+  find "$h/.claude/projects" -mindepth 2 -maxdepth 2 -type f -name '*.jsonl' -mmin -__MINUTES__ -printf '%p\t%s\t%T@\n' 2>/dev/null |
+  while IFS="$tab" read -r f size mt; do
+    printf 'F\t%s\t%s\t%s\n' "$f" "$size" "$mt"
+    grep -qxF "$f$tab$size$tab$mt" "$known" && continue
+    printf '@\t%s\n' "$f"
+    awk 'NR <= 50 && /"cwd"/ && n < 10 { print "W\t" $0; n++ }
+         index($0, "\"type\":\"custom-title\"") { c = $0 }
+         index($0, "\"type\":\"ai-title\"") { a = $0 }
+         index($0, "\"subtype\":\"away_summary\"") { s = $0 }
+         index($0, "{\"type\":\"last-prompt\"") == 1 { p = $0 }
+         END { if (c != "") print "C\t" c; if (a != "") print "A\t" a; if (s != "") print "Y\t" s; if (p != "") print "P\t" p }' "$f"
+  done
+  for f in "$h"/.claude/sessions/*.json; do
+    [ -f "$f" ] && { printf 'S\t'; tr -d '\n' < "$f"; echo; }
+  done
+done
+grep -la claude /proc/[0-9]*/cmdline 2>/dev/null | sed 's|/proc/\([0-9]*\)/cmdline|L\t\1|'
+rm -f "$known"
+'@.Replace('__KNOWN__', ($known -join "`n")).Replace('__MINUTES__', [string]($Days * 1440))
+
+    $files = New-Object System.Collections.ArrayList
+    $byPath = @{}
+    $registry = New-Object System.Collections.ArrayList
+    $pids = @{}
+    $cur = $null
+    foreach ($line in (Invoke-WslScript $distro $script)) {
+        $part = $line -split "`t", 2
+        $tag = $part[0]
+        if ($part.Count -lt 2) { continue }
+        switch ($tag) {
+            'F' {
+                $f = $part[1] -split "`t"
+                if ($f.Count -lt 3) { break }
+                $ms = [long]([double]::Parse($f[2], [Globalization.CultureInfo]::InvariantCulture) * 1000)
+                $file = [pscustomobject]@{
+                    Key = "wsl:${distro}:$($f[0])"; Path = "\\wsl`$\$distro" + ($f[0] -replace '/', '\')
+                    Id = [IO.Path]::GetFileNameWithoutExtension($f[0])
+                    LastWrite = [DateTimeOffset]::FromUnixTimeMilliseconds($ms).LocalDateTime
+                    Stamp = "$($f[1])|$($f[2])"; Distro = $distro; Raw = $null
+                }
+                [void]$files.Add($file); $byPath[$f[0]] = $file
+            }
+            '@' {
+                $cur = $byPath[$part[1]]
+                if ($cur) { $cur.Raw = @{ Cwd = $null; Entry = $null; Custom = $null; Ai = $null; Away = $null; Prompt = $null } }
+            }
+            'W' {
+                if ($cur -and -not $cur.Raw.Cwd) {
+                    $j = try { $part[1] | ConvertFrom-Json } catch { $null }
+                    if ($j -and $j.cwd) { $cur.Raw.Cwd = $j.cwd; $cur.Raw.Entry = $j.entrypoint }
+                }
+            }
+            'C' { if ($cur) { $cur.Raw.Custom = $part[1] } }
+            'A' { if ($cur) { $cur.Raw.Ai = $part[1] } }
+            'Y' { if ($cur) { $cur.Raw.Away = $part[1] } }
+            'P' { if ($cur) { $cur.Raw.Prompt = $part[1] } }
+            'S' { $j = try { $part[1] | ConvertFrom-Json } catch { $null }; if ($j -and $j.sessionId -and $j.pid) { [void]$registry.Add($j) } }
+            'L' { $pids[$part[1]] = $true }
+        }
+    }
+    [pscustomobject]@{ Files = $files; Live = @($registry | Where-Object { $pids.ContainsKey([string]$_.pid) }) }
+}
+
+# One pass over a transcript: the folder it ran in (named in the first lines) and, with $scan, the last title,
+# recap and prompt lines. Opened in a way that lets Claude Code keep writing to it.
+function Read-Transcript([string]$path, [bool]$scan) {
+    $r = @{ Cwd = $null; Entry = $null; Custom = $null; Ai = $null; Away = $null; Prompt = $null }
+    $stream = $null
+    try {
+        $stream = New-Object IO.FileStream($path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+            ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete), 65536)
+        $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8, $true, 65536)
+        $n = 0
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $n++
+            if (-not $r.Cwd -and $n -le 50 -and $line.Contains('"cwd"')) {
+                $j = try { $line | ConvertFrom-Json } catch { $null }
+                if ($j -and $j.cwd) { $r.Cwd = $j.cwd; $r.Entry = $j.entrypoint }
+            }
+            if (-not $scan) { if ($r.Cwd -or $n -ge 50) { break } else { continue } }
+            if ($line.Contains('"type":"custom-title"')) { $r.Custom = $line }
+            elseif ($line.Contains('"type":"ai-title"')) { $r.Ai = $line }
+            if ($line.Contains('"subtype":"away_summary"')) { $r.Away = $line }
+            if ($line.StartsWith('{"type":"last-prompt"')) { $r.Prompt = $line }
+        }
+    } catch { } finally { if ($stream) { $stream.Dispose() } }
+    $r
+}
+
+# Title: the last /rename (custom-title), else the generated title (ai-title).
+# Summary: Claude's last "while you were away" recap, else the last prompt, quoted.
+function Get-TitleAndSummary($r) {
+    $title = $null; $summary = $null
+    $pick = if ($r.Custom) { $r.Custom } else { $r.Ai }
+    if ($pick) {
+        $t = $pick | ConvertFrom-Json
+        $title = if ($t.customTitle) { $t.customTitle } else { $t.aiTitle }
+    }
+    if ($r.Away) {
+        $summary = ($r.Away | ConvertFrom-Json).content -replace '\s*\(disable recaps in /config\)\s*$', ''
+    } elseif ($r.Prompt) {
+        $summary = '"' + ($r.Prompt | ConvertFrom-Json).lastPrompt + '"'
+    }
+    if ($summary) { $summary = ($summary -replace '\s+', ' ').Trim() }
+    @{ Title = $title; Summary = $summary }
 }
 
 function Cut($text, $n) {
@@ -390,77 +507,72 @@ function Resolve-Update([int]$waitMs) {
 Write-Status 'reading sessions...'
 $live = @{}
 foreach ($s in Get-LiveSessions) { $live[$s.sessionId] = $s }
-# Windows first, then every Claude Code config folder found in WSL
-$sources = @([pscustomobject]@{ Claude = $claudeDir; Distro = $null }) + @(Get-WslSources)
-foreach ($src in $sources | Where-Object Distro) {
-    foreach ($s in Get-WslLiveSessions $src) { $live[$s.sessionId] = $s }
+
+# What was read in each transcript, kept between runs: a transcript is read again only when its size or date changed
+$cacheFile = Join-Path $env:LOCALAPPDATA 'Clazarus\cache.json'
+$cache = @{}
+if (-not $NoCache -and (Test-Path -LiteralPath $cacheFile)) {
+    try {
+        $loaded = Get-Content -LiteralPath $cacheFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($loaded.version -eq 1) { foreach ($e in $loaded.files.PSObject.Properties) { $cache[$e.Name] = $e.Value } }
+    } catch { }
 }
+$newCache = @{}
 
 $since = (Get-Date).AddDays(-$Days)
 # Only transcripts at the root of each project (subfolders hold subagent transcripts)
-$files = @(foreach ($src in $sources) {
-    $distro = $src.Distro
-    Get-ChildItem (Join-Path $src.Claude 'projects') -Directory | ForEach-Object {
-        Get-ChildItem $_.FullName -File -Filter *.jsonl
-    } | Where-Object { $_.LastWriteTime -ge $since } | ForEach-Object { [pscustomobject]@{ File = $_; Distro = $distro } }
-})
+$items = New-Object System.Collections.ArrayList
+foreach ($f in @([IO.DirectoryInfo]::new((Join-Path $claudeDir 'projects')).GetDirectories() | ForEach-Object {
+    $_.GetFiles('*.jsonl')
+} | Where-Object { $_.LastWriteTime -ge $since })) {
+    [void]$items.Add([pscustomobject]@{
+        Key = $f.FullName; Path = $f.FullName; Id = $f.BaseName; LastWrite = $f.LastWriteTime
+        Stamp = "$($f.Length)|$($f.LastWriteTimeUtc.Ticks)"; Distro = $null; Raw = $null
+    })
+}
+# Then every WSL distribution
+foreach ($distro in Get-WslDistros) {
+    $wsl = Get-WslData $distro
+    foreach ($s in $wsl.Live) { $live[$s.sessionId] = $s }
+    foreach ($w in $wsl.Files) { [void]$items.Add($w) }
+}
 
 $read = 0
-$sessions = foreach ($item in $files) {
-    $f = $item.File
+$sessions = foreach ($item in $items) {
     # As soon as GitHub answers with a newer version, stop reading: the new version reads them again
     if (-not $updateDecided -and $updateHandle.IsCompleted) {
         Resolve-Update 0
         if ($updateTo) { break }
     }
     $read++
-    Write-Status "reading sessions  $read/$($files.Count)"
-    $cwd = $null; $entry = $null
-    foreach ($line in (Get-Content $f.FullName -TotalCount 50 -Encoding UTF8)) {
-        if ($line -notmatch '"cwd"') { continue }
-        $j = $line | ConvertFrom-Json
-        if ($j.cwd) { $cwd = $j.cwd; $entry = $j.entrypoint; break }
-    }
-    if (-not $cwd) { continue }
-    if (-not $IncludeDesktop -and $entry -and $entry -ne 'cli') { continue }
+    Write-Status "reading sessions  $read/$($items.Count)"
 
     # A running session only shows on the "running" line: its registry name is all it needs
-    $isLive = $live.ContainsKey($f.BaseName)
-    $title = if ($isLive) { $live[$f.BaseName].name }
-    $summary = $null
-    if (-not $isLive) {
-        # One pass over the transcript for the title and the summary
-        $hits = Select-String -Path $f.FullName -Encoding UTF8 `
-            -Pattern '"type":"(custom-title|ai-title)"', '"subtype":"away_summary"', '^\{"type":"last-prompt"'
-
-        # Title: the last /rename (custom-title), else the generated title (ai-title)
-        $custom = $hits | Where-Object { $_.Line -match '"type":"custom-title"' } | Select-Object -Last 1
-        $pickLine = if ($custom) { $custom } else { $hits | Where-Object { $_.Line -match '"type":"ai-title"' } | Select-Object -Last 1 }
-        if ($pickLine) {
-            $t = $pickLine.Line | ConvertFrom-Json
-            $title = if ($t.customTitle) { $t.customTitle } else { $t.aiTitle }
-        }
-
-        # Summary: Claude's last "while you were away" recap, else the last prompt, quoted
-        $away = $hits | Where-Object { $_.Line -match '"subtype":"away_summary"' } | Select-Object -Last 1
-        $prompt = $hits | Where-Object { $_.Line -match '^\{"type":"last-prompt"' } | Select-Object -Last 1
-        if ($away) {
-            $summary = ($away.Line | ConvertFrom-Json).content -replace '\s*\(disable recaps in /config\)\s*$', ''
-        } elseif ($prompt) {
-            $summary = '"' + ($prompt.Line | ConvertFrom-Json).lastPrompt + '"'
-        }
-        if ($summary) { $summary = ($summary -replace '\s+', ' ').Trim() }
+    $isLive = $live.ContainsKey($item.Id)
+    $hit = $cache[$item.Key]
+    if ($hit -and $hit.Stamp -ne $item.Stamp) { $hit = $null }
+    if ($hit -and ($hit.Scanned -or $isLive)) {
+        $cwd = $hit.Cwd; $entry = $hit.Entry; $title = $hit.Title; $summary = $hit.Summary; $scanned = [bool]$hit.Scanned
+    } else {
+        $r = if ($item.Raw) { $item.Raw } else { Read-Transcript $item.Path (-not $isLive) }
+        $cwd = $r.Cwd; $entry = $r.Entry; $title = $null; $summary = $null
+        $scanned = [bool]$item.Raw -or -not $isLive
+        if ($scanned) { $ts = Get-TitleAndSummary $r; $title = $ts.Title; $summary = $ts.Summary }
     }
+    $newCache[$item.Key] = @{ Stamp = $item.Stamp; Cwd = $cwd; Entry = $entry; Scanned = $scanned; Title = $title; Summary = $summary }
+    if (-not $cwd) { continue }
+    if (-not $IncludeDesktop -and $entry -and $entry -ne 'cli') { continue }
+    if ($isLive) { $title = $live[$item.Id].name; $summary = $null }
 
     [pscustomobject]@{
-        LastActivity = $f.LastWriteTime
+        LastActivity = $item.LastWrite
         Title        = if ($title) { $title } else { '(untitled)' }
         Summary      = $summary
         Directory    = $cwd
         Distro       = $item.Distro
         Place        = if ($item.Distro) { "$($item.Distro):$cwd" } else { $cwd }
-        SessionId    = $f.BaseName
-        FilePath     = $f.FullName
+        SessionId    = $item.Id
+        FilePath     = $item.Path
         Live         = $isLive
         InGroup      = $false
     }
@@ -505,6 +617,15 @@ if ($updateTo) {
 }
 
 $sessions = @($sessions | Sort-Object LastActivity -Descending)
+
+if (-not $NoCache) {
+    try {
+        New-Item -ItemType Directory -Force (Split-Path $cacheFile) | Out-Null
+        $json = [pscustomobject]@{ version = 1; files = $newCache } | ConvertTo-Json -Depth 4 -Compress
+        [IO.File]::WriteAllText("$cacheFile.tmp", $json, (New-Object Text.UTF8Encoding $false))
+        Move-Item "$cacheFile.tmp" $cacheFile -Force
+    } catch { }
+}
 
 # End of the pre-selected window:
 #   no session running yet -> the last shutdown, which is when the sessions were cut off
@@ -716,7 +837,7 @@ function Get-ShellCommand($shell, $s, [string]$tabTitle) {
 function Get-WslArguments($s, [string]$tabTitle) {
     $t = $tabTitle -replace "'", "'\''"
     $inner = "claude --resume $($s.SessionId) --remote-control '$t' || true && exec `$SHELL -i"
-    # wsl.exe does not strip quotes around the distribution name; names have no spaces (see Get-WslSources)
+    # wsl.exe does not strip quotes around the distribution name; names have no spaces (see Get-WslDistros)
     "-d $($s.Distro) --cd `"$($s.Directory)`" --exec bash -lic `"$inner`""
 }
 

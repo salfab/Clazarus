@@ -88,6 +88,7 @@ Options:
 | `-Days` | `30` | Only list sessions active in the last N days |
 | `-IncludeDesktop` | off | Also list Claude desktop app sessions (they already stay in the app's sidebar) |
 | `-NoWsl` | off | Do not look for sessions inside WSL distributions |
+| `-NoCache` | off | Read every transcript again instead of reusing the previous run's results |
 | `-ListOnly` | off | Print the list without the interactive picker |
 | `-NoUpdate` | off | Skip the update check of the installed copy |
 
@@ -114,13 +115,17 @@ Options:
   cmd and Git Bash are supported; for anything else or when the settings cannot be read, Windows
   PowerShell is used. Git Bash is looked up from `git.exe` on the `PATH`.
 - **WSL**: a `claude` running inside a WSL distribution keeps its sessions in that distribution's
-  home folder, not in your Windows profile. Clazarus reads them as `\\wsl$\<distro>\home\<user>\.claude`
-  (and `root`) for every distribution `wsl -l` lists, except Docker's own, and shows them with the
-  distribution in front of the folder (`Ubuntu:/home/you/project`). A WSL session is reopened
+  home folder, not in your Windows profile. Clazarus reads the `.claude` folder of every user (and
+  `root`) of every distribution `wsl -l` lists, except Docker's own, with a single `wsl.exe` call per
+  distribution (`find`, `awk`, `grep`), because going through `\\wsl$` costs a round trip per folder
+  and per file. It shows them with the distribution in front of the folder (`Ubuntu:/home/you/project`). A WSL session is reopened
   as a tab running `wsl.exe -d <distro> --cd <folder>`, where a bash login shell starts `claude`
   and then leaves you on your shell. The tab takes the look of the Windows Terminal profile named
   after the distribution, which WSL generates, or of the default profile when there is none. Whether
   a WSL session is still running is read from the distribution's `/proc`.
+- **Speed**: what is read in each transcript (folder, title, recap) is kept in
+  `%LOCALAPPDATA%\Clazarus\cache.json`, and a transcript is read again only when its size or date
+  changed. `-NoCache` ignores it. The file can be deleted at any time.
 - **Remote Control**: every resurrected session starts with `--remote-control "<title>"`, so it
   shows up under its own name in the Claude app. Whether a session had Remote Control before the
   reboot is not recorded anywhere that survives it, so it is enabled for all of them.
@@ -136,8 +141,9 @@ Options:
 
 - A session left idle for more than `-Hours` before the shutdown is not pre-selected. It is still
   listed; select it by hand.
-- Reading WSL sessions starts the distributions that are stopped (Windows does it when their files
-  are opened), which takes a moment; `-NoWsl` skips them.
+- Reading WSL sessions starts the distributions that are stopped, which takes a moment; `-NoWsl`
+  skips them. The distribution needs GNU `find` (for `-printf`), `awk` and `grep`, as Ubuntu and
+  Debian have; a minimal busybox-based one (Alpine) may not, and its sessions are then not listed.
 - In WSL, `claude` must be found by a bash login shell (`bash -lic`), which is where the installer
   of Claude Code puts it. If you only set its `PATH` in `.zshrc`, the tab will open without it.
 - Sleep and hibernation are not shutdowns: they leave the shutdown time unchanged. That matters
